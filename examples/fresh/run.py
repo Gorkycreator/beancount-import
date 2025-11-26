@@ -45,6 +45,10 @@ def run_reconcile(extra_args):
             account='Liabilities:Amex-Credit-Card',
             directory=os.path.join(data_dir, 'importers')
         ),
+        dict(
+            module='beancount_import.source.simpleFIN',
+            json_file=os.path.join(data_dir, 'simpleFIN/simpleFIN.json')
+        )
     ]
 
     beancount_import.webserver.main(
