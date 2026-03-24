@@ -1,400 +1,138 @@
 """SimpleFIN transaction source.
 
-It imports transactions, balance information, and price information.
+Imports transactions and balance information for cash accounts. This source
+does not provide enough information about holdings to calculate lots, so
+transactions are imported into an optional CASH account while balance and 
+rice directives are added per stock.
+
 
 Data format
 ===========
 
-To use, first download transaction data into a directory on the filesystem.  You
-might have a directory structure like:
+This importer uses the json paylod returned by SimpleFin's API. The data
+should already be saved to a file on disk. Finance-dl has a corresponding
+download script that calls the API and saves this file.
 
-    financial/
-      data/
-        institution/
-          account_id/
-            *.ofx
+While beancount-import could technically include this behavior, it has been
+separated because the API has a limited number of calls per day and that
+should not be taxed by re-launching beancount-import.
 
-where financial/ also contains your beancount journal files, and `institution`
-and `account_id` are replaced by the actual institution and account id.
-
-If your institution supports the OFX protocol, you can use the finance_dl.ofx
-module to automatically download data in the requisite format.  You can also
-manually download OFX-format statements and place them in a directory.
-Duplicate transactions, as determined by the FITID field, are automatically
-excluded.  Therefore, if downloading manually, you should just ensure that there
-are no gaps in the date ranges selected; overlap will not cause any problems.
 
 Specifying the source to beancount_import
 =========================================
 
-Within your Python script for invoking beancount_import, you might use an
-expression like the following to specify the ofx source:
+Within your Python script for invoking beancount_import, use an expression
+like the following to specify the SimpleFin source:
 
     dict(module='beancount_import.source.simpleFIN',
          filepath=os.path.join(journal_dir, 'data/simpleFIN/simpleFIN.json'),
     )
 
-where `journal_dir` refers to the financial/ directory.
+`journal_dir` is typically your root folder for beancount files, but so long as
+the path resolves to a json file containing a dump of the API data, you can
+generate the path however you prefer.
 
-The `cache_filename` key is optional, but is recommended to speed up parsing if
-you have a large amount of OFX data.  When using the `cache_filename` option,
-adding and deleting OFX files is fine, but if you modify existing OFX files, you
-must delete the cahe file manually.
 
 Specifying individual accounts
 ==============================
 
-The source specification does not itself indicate anything about the mapping to
-accounts.  That information is instead specified in the Beancount journal
-itself.
+Mapping of SimpleFin accounts to Beancount accounts is specified in the
+Beancount journal itself using metadata. You can associate them as follows:
 
-SimpleFIN maintains an ID per account that can be used to uinquely identify
-a mapping to the appropriate beancount account.  You can associate a given
-SimpleFIN account ID with a Beancount account as follows:
+    2014-01-01 open Assets:Investment:Vanguard:CASH
+      simplefin_id: "ACT-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxx"
+      check_regex_pattern: "Check #(\\d+)"
+
+The `check_regex_pattern` key is optional, and should contain a valid regex
+with exactly one capture group surrounding the check number. This regex will
+be applied to the description of the transaction. If successful, the check
+regex will add a `check: ####` metadata entry on the associated posting.
+Non-numeric characters in the capture group will cause errors!
+
+For accounts with holdings, they will be broken down into sub-accounts based
+on the ticker symbol, which will optionally replace `:CASH` in the account name.
+
+    2014-01-01 open Assets:Investment:Vanguard:CASH
+      simplefin_id: "ACT-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxx"
+    
+    Assets:Investment:Vanguard:CASH  --> Cash transactions go here
+    Assets:Investment:Vanguard:VOO   --> VOO balance directives go here
+
+            -------- or ----------
 
     2014-01-01 open Assets:Investment:Vanguard
       simplefin_id: "ACT-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxx"
-      simplefin_account_type: "securities_only"
+    
+    Assets:Investment:Vanguard       --> Cash transactions go here
+    Assets:Investment:Vanguard:VOO   --> VOO balance directives go here
 
-The `simplefin_id` and `ofx_account_type` metadata fields must be specified.
+If an unmapped SimpleFin account is identified in the source json, an error
+will be thrown to the beancount-import errors tab. This includes the name of
+the account alongside the id for quick reference.
 
-
-The `ofx_account_type` must be one of the following:
-
-  - `"cash_only"`: Indicates that the account holds cash only, no securities.
-    Transactions are posted directly to the specified Beancount account, rather
-    than to a `:Cash` suffix.  Any transactions involving securities found in
-    the OFX file will be assumed to due to a bank deposit sweep program, or
-    similar, and are ignored.
-
- - `"securities_and_cash"`: Indicates that the account holds both securities and
-   cash.  All BUY* transactions are funded from a `:Cash`-suffixed account, and
-   the proceeds of all SELL* and INCOME transactions are also posted to the
-   `:Cash`-suffixed account.
-
- - `"securities_only"`: Indicates that the account holds securities, and no cash
-   (e.g. many types of Vanguard accounts).  All BUY* transactions are funded
-   from an unknown, external account (which may be predicted automatically), and
-   the proceeds of all SELL* and INCOME transactions are also posted to an
-   unknown, external account.
-
- - `"securities_and_pending_cash"`: Like the `"securities_only"` case, indicates
-   that the account holds securities, and no cash.  However, a fictitious
-   `:Cash`-suffixed account is still used to fund all BUY* transactions and for
-   the proceeds from all SELL* and INCOME transactions (like the
-   `"securities_and_cash"` case).  Additionally, for each such transaction, a
-   separate transfer transaction between the `:Cash`-suffixed account and an
-   unknown external account is also created, in order to restore the balance of
-   the `:Cash` account to zero.  In most cases the `"securities_only"` account
-   type will be preferable to this account type, but this account type may make
-   it easier to manually enter transactions, may be more compatible with
-   existing transactions not imported using this module, and may also help avoid
-   balance discrepancies in the case that two institutions post a transaction on
-   different dates.
-
-Depending on the type of the account and the type of transactions to be
-imported, some additional metadata fields must also be specified for the
-account.
-
-For all types of accounts, the following optional metadata fields may be
-specified:
-
- - `quantity_round_digits`: Rounds the number of units to this many decimal
-   places.  This can be useful for avoiding balance errors in some cases.  For
-   example, Vanguard 401k accounts may benefit from a `quantity_round_digits`
-   value of 3.
-
- - `ignore_transaction_regexp`: Specifies a regular expression (in the syntax
-   accepted by the Python `re` module) to be matched against the start of the
-   narration of each generated transaction.  Transactions that match are
-   skipped.  This is useful for dealing with spurious transactions of a
-   particular form.
-
-For accounts with non-cash holdings, the following metadata fields may be
-specified:
-
- - `xxx_income_account`, where `xxx` is one of `div`, `interest`, `cgshort`,
-   `cglong`, or `misc`: Specifies the income account prefix used for
-   transactions with an `INCOMETYPE` of `DIV`, `INTEREST`, `CGSHORT`, `CGLONG`,
-   or `MISC`, respectively.  If you specify a `div_income_account` of
-   `"Income:MyBank:Dividends"`, and then receive a dividend from a security
-   `XYZ`, the income will be posted to `Income:MyBank:Dividends:XYZ`.
-
- - `capital_gains_account`: Specifies the account prefix used for capital gains
-   and losses due to the sale of any security.  If you specify a
-   `capital_gains_account` of `"Income:MyBank:Capital-Gains"` and then sell
-   shares of a security `XYZ`, the gains or losses will be posted to
-   `Income:MyBank:Capital-Gains:XYZ`.
-
- - `fees_account`: Brokerage fees associated with individual transactions are
-   posted to this account.  A typical value would be
-   `"Expenses:Investment-Fees:MyBank:Brokerage-Fees"`.
-
- - `commission_account`: Commission fees associated with individual transactions
-   are posted to this account.  A typical value would be
-   `"Expenses:Investment-Fees:MyBank:Commission-Fees"`.
-
-Each of the above fields is required if, and only if, an imported transaction
-requires it.  For example, you need not specify a `div_income_account` if you
-have no dividend transactions.
-
-For 401(k) accounts, several additional metadata fields may also be specified:
-
- - `xxx_account`, where `xxx` is one of `pretax`, `aftertax`, `match`,
-   `profitsharing`, `rollover`: Specifies the account prefix to use for the
-   PRETAX, AFTERTAX, MATCH, PROFITSHARING, ROLLOVER sub-accounts, respectively.
-   If not specified, defaults to a suffix of `:PreTax`, `:AfterTax`, `:Match`,
-   `:ProfitSharing`, `:Rollover`, respectively on the main account.  Using a
-   typical `pretax_account` value of
-   `"Assets:Retirement:MyBank:Company401k:PreTax"`, shares of security XYZ would
-   be held in `Assets:Retirement:MyBank:Company401k:PreTax:XYZ` and
-   `Assets:Retirement:MyBank:Company401k:PreTax:Cash` would be used as the cash
-   account (if the `account_type` is `securities_and_cash` or
-   `securities_and_pending_cash`).
-
- - `xxx_contribution_account`, where `xxx` is one of `pretax`, `aftertax`,
-   `match`, `profitsharing`, `rollover`: Specifies the account from which BUY*
-   transactions for the specified account type are funded.  If not specified,
-   generated BUY* transactions will leave the funding source unknown
-   (i.e. `Expenses:FIXME`).  For example, you may wish to specify a
-   `match_contribution_account` of `"Income:MyCompany:Match"`.
-
-IRA account example
--------------------
-
-    2014-01-01 open Assets:Investment:Vanguard
-      ofx_org: "Vanguard"
-      ofx_broker_id: "vanguard.com"
-      account_id: "XXXXXXXXXXXX"
-      ofx_account_type: "securities_only"
-      div_income_account: "Income:Vanguard:Dividends"
-      capital_gains_account: "Income:Vanguard:Capital-Gains"
-
-Investment account with cash holdings example
----------------------------------------------
-
-    2014-01-01 open Assets:Investment:MyBank
-      ofx_org: "Vanguard"
-      ofx_broker_id: "vanguard.com"
-      account_id: "XXXXXXXXXXXX"
-      ofx_account_type: "securities_and_cash"
-      div_income_account: "Income:MyBank:Dividends"
-      interest_income_account: "Income:MyBank:Interest"
-      fees_account: "Expenses:Financial:Investment-Fees:MyBank"
-      capital_gains_account: "Income:MyBank:Capital-Gains"
-
-401(k) account example
-----------------------
-
-    2014-01-01 open Assets:Retirement:Vanguard:Company401k
-      ofx_org: "Vanguard"
-      ofx_broker_id: "vanguard.com"
-      account_id: "XXXXXXX"
-      ofx_account_type: "securities_only"
-      div_income_account: "Income:Vanguard:Dividends"
-      fees_account: "Expenses:Financial:Investment-Fees:Vanguard"
-      match_contribution_account: "Income:Company:Match"
-      aftertax_account: "Assets:Retirement:Vanguard:Company401k:AfterTax"
-      pretax_account: "Assets:Retirement:Vanguard:Company401k:PreTax"
-      match_account: "Assets:Retirement:Vanguard:Company401k:Match"
-      capital_gains_account: "Income:Vanguard:Capital-Gains"
-      quantity_round_digits: 3
-
-Checking, savings, or credit card account
------------------------------------------
-
-    2014-01-01 open Assets:Checking
-      ofx_org: "MyBank"
-      ofx_broker_id: "MyBank"
-      ofx_account_type: "cash_only"
-      account_id: "XXXXXXXX"
-
-Dealing with missing ticker names
----------------------------------
-
-By default, the TICKER tag specified for each security in the OFX file is used
-as the currency name and sub-account name within the beancount file.  However,
-sometimes the TICKER field is missing or not a valid Beancount currency
-identifier.  In that case, you must manually specify the mapping from CUSIP to a
-symbol name by creating a commodity directive in your beancount journal as
-follows:
-
-    1900-01-01 commodity VANGUARD-92204E878
-      cusip: "92204E878"
-
-Dealing with cash-equivalent securities
----------------------------------------
-
-In some accounts, a part or all of the cash holdings may be held under a
-cash-equivalent security (with a unit price of 1) corresponding to a Bank
-Deposit Sweep Program, or something similar.  By default, this would result in a
-bunch of spurious BUY/SELL transactions that convert between cash and this
-cash-equivalent security.  To avoid this problem, for any cash-equivalent
-security, you can create a commodity directive with a `equivalent_currency`
-metadata field specifying the currency to which it is equivalent.  For example:
-
-    1900-01-01 commodity QTSAQ
-      equivalent_currency: "USD"
 
 Imported transaction format
 ===========================
 
-Cash-only transactions
-----------------------
-
-    2012-07-27 * "INVBANKTRAN - TRANSFERRED FROM VS X10-08144-1"
-      Assets:Savings:Fidelity   115.83 USD
+    2012-07-27 * "a payee name" "transaction description - my memo"
+      Assets:Savings:MyBank   115.83 USD
         date: 2012-07-27
-        ofx_fitid: "X0000000000000000000002"
-        ofx_memo: "TRANSFERRED FROM VS X10-08144-1"
-        ofx_type: "INVBANKTRAN"
+        simplefin_trnid: "TRN-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxx"
+        memo: "my memo"
+        description: "transaction description"
+        payee: "a payee name"
       Expenses:FIXME                -115.83 USD
 
-The `ofx_fitid` metadata field associates the posting with the corresponding
-entry in the OFX file.  The `ofx_name`/`ofx_memo` and `ofx_type` metadata fields
+The `simplefin_trnid` metadata field associates the posting with the corresponding
+entry in the JSON file. The `memo`, `description`, and `payee` metadata fields
 provide features for predicting the unknown `Expenses:FIXME` account.
 
-Buy and sell transactions for `"securities_and_cash"` accounts
---------------------------------------------------------------
 
-For BUY* and SELL* OFX transactions when the `account_type` is
-`"securities_and_cash"`, Beancount transactions of the following form are
-generated:
+Development Notes:
+==================
 
-    2018-08-01 * "BUYSTOCK"
-      Assets:Investment:MyBank:SDVMV         60.01318 SDVMV {67.141053527 USD}
-        date: 2018-08-01
-        ofx_fitid: "aedf1852aa39a54-623ee.4d104.5"
-        ofx_type: "BUYSTOCK"
-      Assets:Investment:MyBank:Cash          -4115.86 USD
-        ofx_fitid: "aedf1852aa39a54-623ee.4d104.5"
-      Expenses:Investment:MyBank:Fees         63.4869 USD
-      Expenses:Investment:MyBank:Commission   23.0233 USD
+SimpleFIN can connect to brokerage accounts and retrieve transactions, but the returned data
+just represents the cash side, and does not supply enough to construct the lot that was purchased.
 
-    2018-08-01 * "SELLSTOCK"
-      Assets:Investment:MyBank:EEBHF         -41.50416 EEBHF {} @ 83.661853593 USD
-        date: 2018-08-01
-        ofx_fitid: "4a5141ead2c672e8a559.65-80e.b"
-        ofx_type: "SELLSTOCK"
-      Income:MyBank:Capital-Gains:EEBHF
-      Assets:Investment:MyBank:Cash            3382.60 USD
-        ofx_fitid: "4a5141ead2c672e8a559.65-80e.b"
-      Expenses:Investment:MyBank:Fees          31.9944 USD
-      Expenses:Investment:MyBank:Commission    57.7239 USD
+The user should set up the following:
 
-Note that the cost of the shares is not specified in the generated SELL
-transaction, because the OFX transaction does not provide lot information.  For
-the same reason, the amount for the `Capital-Gains` posting is also left
-unspecified.  Instead, the Beancount booking mechanism will determine the cost
-and the capital gains automatically.
+2026-03-16 open Assets:MyBrokerage:CASH    USD
+  simplefin_id: ######
 
-Buy and sell transactions for `"securities_and_pending_cash"` accounts
-----------------------------------------------------------------------
+Transactions will be suggested with one leg in this account, and the user can put the other in a
+dummy account to fill in at a later date (or supply some source that matches another transaction).
 
-When the `account_type` is `"securities_and_pending_cash"`, exactly the same
-Beancount transactions are generated as for an `account_type` of
-`"securities_and_cash"`, but in addition a separate transfer transaction is also
-created for posting to the `:Cash` account:
+Provided holdings are be treated as balances on the given dates. Testing proved that, when cost
+basis was supplied, it was an average--which doesn't help much. That info will be discarded
+and only the timestamp, ticker symbol, and shares will be recorded in a balance and price directive.
 
-    2011-07-15 * "SELLMF - THIS IS A MEMO"
-      Assets:Investment:Vanguard:VFINX     -42.123 VFINX {} @ 100 USD
-        ofx_fitid: "01234567890.0123.07152011.0"
-        date: 2011-07-15
-        ofx_memo: "THIS IS A MEMO"
-        ofx_type: "SELLMF"
-      Income:Vanguard:Capital-Gains:VFINX
-      Assets:Investment:Vanguard:Cash      4212.30 USD
-        ofx_fitid: "01234567890.0123.07152011.0"
+For example, if SimpleFIN provides:
+    {
+        "id": "HOL-#########",
+        "created": 1765913758,
+        "currency": "USD",
+        "cost_basis": "0.00",
+        "description": "Some sort of stocky thing",
+        "market_value": "507.68",
+        "purchase_price": "0.00",
+        "shares": "15.87",
+        "symbol": "STOK"
+    }
 
-    2011-07-15 * "Transfer due to: SELLMF - THIS IS A MEMO"
-      Assets:Investment:Vanguard:Cash  -4212.30 USD
-        ofx_fitid: ">01234567890.0123.07152011.0"
-        date: 2011-07-15
-        ofx_memo: "THIS IS A MEMO"
-        ofx_type_transfer: "SELLMF"
-      Expenses:FIXME                    4212.30 USD
+beancount-import will suggest:
 
-The `ofx_type_transfer` and `ofx_name`/`ofx_memo` metadata fields provide
-features for predicting the unknown `Expenses:FIXME` account.
+2026-03-16 price STOK     31.98991808443604 USD
+2026-03-16 balance Assets:MyBrokerage:STOK    15.87 STOK
 
-REINVEST transactions
----------------------
+Where...
+- `created` is used to determine the date
+- the connected account's "CASH" is replaced with the symbol
+  - If the child account is not CASH, the symbol will just be added as a sub-account
+- Market value and shares are used to calculate the price
+- Currency is used to determine the price units
 
-    2018-06-21 * "REINVEST - DIV"
-      Assets:Retirement:Vanguard:Roth-IRA:TYCDT  31.704 TYCDT {2.94 USD}
-        date: 2018-06-21
-        ofx_fitid: "7c9254b784a.a9bd.edcfa27b.b"
-        ofx_type: "REINVEST"
-      Income:Vanguard:Dividends:TYCDT            -93.21 USD
 
-INCOME transactions
--------------------
-
-For `INCOME` OFX transactions, Beancount transactions of the following form are
-generated when the `account_type` is `"securities_and_cash"`:
-
-    2018-07-02 * "INCOME - DIV"
-      Assets:Investment:MyBank:Cash   62.65 USD
-        date: 2018-07-02
-        ofx_fitid: "fd2561ce31fca077e.87f.0"
-        ofx_type: "INCOME"
-      Income:MyBank:Dividends:URMFO  -62.65 USD
-
-Outgoing TRANSFER transactions
-------------------------------
-
-For outgoing `TRANSFER` transactions, Beancount transactions of the following
-form are generated:
-
-    2013-09-05 * "TRANSFER - MATCH - Investment Expense"
-      Assets:Retirement:Vanguard:Company401k:Match:VANGUARD-92202V351  -0.04241 VANGUARD-92202V351 {} @ 39.37 USD
-        date: 2013-09-05
-        ofx_fitid: "1234567890123456795AAA"
-        ofx_memo: "Investment Expense"
-        ofx_type: "TRANSFER"
-      Income:Vanguard:Capital-Gains:VANGUARD-92202V351
-      Expenses:FIXME                                                       1.67 USD
-
-The `ofx_memo`/`ofx_name` and `ofx_type` metadata fields provide features for
-predicting the unknown `Expenses:FIXME` account.
-
-Incoming TRANSFER transactions
-------------------------------
-
-For incoming `TRANSFER` transactions, Beancount transactions of the following
-form are generated:
-
-    2014-06-30 * "TRANSFER"
-      Assets:Investment:ExampleOrg:BAR  6.800992 BAR {1 USD, "FIXME"}
-        date: 2014-06-30
-        ofx_fitid: "XXXXXXXXX2"
-        ofx_type: "TRANSFER"
-      Expenses:FIXME                                 -198.69 USD
-
-Because the OFX transaction does not provide lot information, a dummy price and
-label of `{1 USD, "FIXME"}` is specified in the transaction.  After adding the
-generated transaction to your journal, you will need to manually replace the
-posting with one or more postings specifying the correct lots.  In the modified
-transaction, the `date` and `ofx_fitid` fields should also be duplicated on all
-of the manually created postings, as shown below:
-
-    2014-06-30 * "TRANSFER"
-      Assets:Investment:ExampleOrg:BAR  6.000000 BAR {23.57 USD, 2012-03-07}
-        date: 2014-06-30
-        ofx_fitid: "XXXXXXXXX2"
-        ofx_type: "TRANSFER"
-      Assets:Investment:ExampleOrg:BAR  0.800992 BAR {29.41 USD, 2012-04-08}
-        date: 2014-06-30
-        ofx_fitid: "XXXXXXXXX2"
-        ofx_type: "TRANSFER"
-      Assets:Investment:AcmeOrg:BAR    -6.000000 BAR {23.57 USD, 2012-03-07}
-        date: 2014-07-01
-        ofx_fitid: "YYYYYYYYY7"
-        ofx_type: "TRANSFER"
-      Assets:Investment:AcmeOrg:BAR    -0.800992 BAR {29.41 USD, 2012-04-08}
-        date: 2014-07-01
-        ofx_fitid: "YYYYYYYYY7"
-        ofx_type: "TRANSFER"
+======================================================
 
 Author: Gorkycreator (https://github.com/Gorkycreator)
 """
@@ -412,7 +150,7 @@ from decimal import Decimal
 import datetime
 import re
 
-from beancount.core.data import Balance, Transaction, Posting, Directive, EMPTY_SET
+from beancount.core.data import Balance, Transaction, Posting, Price, Directive, EMPTY_SET
 from beancount.core.amount import Amount
 from beancount.core.convert import get_weight
 from beancount.core.flags import FLAG_OKAY
@@ -431,13 +169,14 @@ from ..posting_date import get_posting_date, POSTING_DATE_KEY
 
 
 # API dictionary keys
-SIMPLEFIN_ACCOUNT_ID_KEY = 'id'
+SIMPLEFIN_SRC_ACCOUNT_ID_KEY = 'id'
 SIMPLEFIN_ACCOUNT_NAME_KEY = 'name'
 SIMPLEFIN_ORG_KEY = 'org'
 SIMPLEFIN_ORG_NAME_KEY = 'name'
 SIMPLEFIN_CURRENCY_KEY = 'currency'
 SIMPLEFIN_BALANCE_KEY = 'balance'
 SIMPLEFIN_BALANCE_DATE_KEY = 'balance-date'
+
 SIMPLEFIN_TRANSACTIONS_KEY = 'transactions'
 SIMPLEFIN_TXN_ID_KEY = 'id'
 SIMPLEFIN_TXN_DATE_KEY = 'transacted_at'
@@ -446,31 +185,52 @@ SIMPLEFIN_TXN_DESC_KEY = 'description'
 SIMPLEFIN_TXN_PAY_KEY = 'payee'
 SIMPLEFIN_TXN_MEMO_KEY = 'memo'
 
+SIMPLEFIN_HOLDINGS_KEY = 'holdings'
+SIMPLEFIN_HLD_ID_KEY = 'id'
+SIMPLEFIN_HLD_DATE_KEY = 'created'
+SIMPLEFIN_HLD_CURRENCY_KEY = 'currency'
+SIMPLEFIN_HLD_DESC_KEY = 'description'
+SIMPLEFIN_HLD_MKT_VAL_KEY = 'market_value'
+SIMPLEFIN_HLD_VALUE_KEY = 'shares'
+SIMPLEFIN_HLD_TICKER_KEY = 'symbol'
 
 # Beancount Metadata keys
+SIMPLEFIN_ACCOUNT_ID_KEY = 'simplefin_id'
+SIMPLEFIN_CHECK_REGEX_KEY = 'check_regex_pattern'
 SIMPLEFIN_FITID_KEY = 'simplefin_trnid'
-SIMPLEFIN_MEMO_KEY = 'simplefin_memo'
+SIMPLEFIN_MEMO_KEY = 'memo'
 POSTING_DESC_KEY = 'description'
 POSTING_PAYEE_KEY = 'payee'
 
+
 SIMPLEFIN_FEATURE_KEYS = [SIMPLEFIN_MEMO_KEY, POSTING_DESC_KEY, POSTING_PAYEE_KEY]
 
-CHECK_REGEXS = (
-    r"Check #(\d+)",  # TODO: this should be a piece of metadata on the account in the accounts.journal file
-)
+CASH_SUFFIX = ":CASH"
+SECURITY_ROUNDING = 4
 
 
 @dataclass
-class RawTransactionEntry:
+class RawEntry:
     id: str
     date: int
     amount: str
     currency: str
     description: str
+
+
+@dataclass
+class RawTransactionEntry(RawEntry):
     payee: str
     memo: str
     account: Optional[str] = None
-    checknum: Optional[str] = None
+    check_regex: Optional[str] = None
+
+
+@dataclass
+class RawHoldingEntry(RawEntry):
+    market_value: float
+    market_currency: str
+    account: Optional[str] = None
 
 
 @dataclass
@@ -481,10 +241,11 @@ class RawAccountStatement():
     currency: str
     balance: dict[str: str]
     transactions: list[RawTransactionEntry]
+    holdings:list[RawHoldingEntry]
 
     @classmethod
     def from_simplefin_statement(cls, data: dict[str: Any]) -> 'RawAccountStatement':
-        id = data.get(SIMPLEFIN_ACCOUNT_ID_KEY)
+        id = data.get(SIMPLEFIN_SRC_ACCOUNT_ID_KEY)
         name = data.get(SIMPLEFIN_ACCOUNT_NAME_KEY)
         org = data.get(SIMPLEFIN_ORG_KEY)
         if org:
@@ -500,18 +261,31 @@ class RawAccountStatement():
         raw_transactions = list()
 
         for txn in transaction_data:
-            description = txn.get(SIMPLEFIN_TXN_DESC_KEY)
-            check_number = scan_for_check_number_matches(description)
             raw_transactions.append(
                 RawTransactionEntry(
                     id=txn.get(SIMPLEFIN_TXN_ID_KEY),
                     date=txn.get(SIMPLEFIN_TXN_DATE_KEY),
                     amount=txn.get(SIMPLEFIN_TXN_AMOUNT_KEY),
                     currency=currency,
-                    description=description,
+                    description=txn.get(SIMPLEFIN_TXN_DESC_KEY),
                     payee=txn.get(SIMPLEFIN_TXN_PAY_KEY),
                     memo=txn.get(SIMPLEFIN_TXN_MEMO_KEY),
-                    checknum=check_number,
+                )
+            )
+
+        holdings_data = data.get(SIMPLEFIN_HOLDINGS_KEY)
+        raw_holdings = list()
+
+        for hld in holdings_data:
+            raw_holdings.append(
+                RawHoldingEntry(
+                    id=hld.get(SIMPLEFIN_HLD_ID_KEY),
+                    date=hld.get(SIMPLEFIN_HLD_DATE_KEY),
+                    amount=hld.get(SIMPLEFIN_HLD_VALUE_KEY),
+                    currency=hld.get(SIMPLEFIN_HLD_TICKER_KEY),
+                    description=hld.get(SIMPLEFIN_HLD_DESC_KEY),
+                    market_value=hld.get(SIMPLEFIN_HLD_MKT_VAL_KEY),
+                    market_currency=hld.get(SIMPLEFIN_HLD_CURRENCY_KEY),
                 )
             )
 
@@ -522,11 +296,12 @@ class RawAccountStatement():
             currency=currency,
             balance=balance,
             transactions=raw_transactions,
+            holdings=raw_holdings,
         )
         return factory_cls
 
 
-class SimpleFinSource(Source):   # This is the ideological equivalent to ofx.ParsedOfxFile because there is only one file
+class SimpleFinSource(Source):
     def __init__(self,
                  json_file: str,
                  **kwargs
@@ -568,7 +343,7 @@ class SimpleFinSource(Source):   # This is the ideological equivalent to ofx.Par
         return 'simpleFIN'
 
 
-def build_transaction_entry(raw: RawTransactionEntry):
+def build_transaction_entry(raw: RawTransactionEntry) -> Transaction:
     if raw.amount == ZERO:
         return None
 
@@ -602,8 +377,10 @@ def build_transaction_entry(raw: RawTransactionEntry):
     if raw.memo:
         posting_meta[SIMPLEFIN_MEMO_KEY] = raw.memo
     
-    if raw.checknum:
-        posting_meta[CHECK_KEY] = raw.checknum
+    check_number = scan_for_check_number_matches(raw.description, [raw.check_regex])
+
+    if check_number:
+        posting_meta[CHECK_KEY] = check_number
 
     # Generate postings
     amount = Decimal(raw.amount)
@@ -636,9 +413,35 @@ def build_transaction_entry(raw: RawTransactionEntry):
     )
 
     return entry
-        
 
-def build_balance_entry(date: datetime.date, account: str, amount: str, currency: str):
+
+def build_holding_entries(raw: RawHoldingEntry) -> tuple[str, Balance, Price]:
+    """
+    Returns a string representing the account, a balance directive, and a price directive
+    """
+
+    date = datetime.date.fromtimestamp(raw.date)
+
+    account = raw.account
+    suffix = f":{raw.currency}"
+    if CASH_SUFFIX in account:
+        account = account.replace(CASH_SUFFIX, suffix)
+    else:
+        account = f"{account}{suffix}"
+
+    balance = build_balance_entry(date, account, raw.amount, raw.currency)
+
+    print(raw)
+    market_price = float(raw.market_value) / float(raw.amount)
+    market_price = str(round(market_price, SECURITY_ROUNDING))
+    print(market_price)
+    price = build_price_entry(date, raw.currency, market_price, raw.market_currency)
+
+    return account, balance, price
+
+
+
+def build_balance_entry(date: datetime.date, account: str, amount: str, currency: str) -> Balance:
     balance = Balance(
         meta={},
         date=date,
@@ -653,27 +456,45 @@ def build_balance_entry(date: datetime.date, account: str, amount: str, currency
     return balance
 
 
-def scan_for_check_number_matches(desc: str) -> Optional[str]:
-  for regex in CHECK_REGEXS:
+def build_price_entry(date: datetime.date, security: str, market_value: str, market_currency: str):
+    price = Price(
+        date=date,
+        meta=None,
+        currency=security,
+        amount=Amount(
+            number=Decimal(market_value),
+            currency=market_currency,
+        ),
+    )
+    return price
+
+
+def scan_for_check_number_matches(desc: str, check_regexs: list[str]) -> Optional[Decimal]:
+  for regex in check_regexs:
+        if regex == None:
+          continue
         match = re.search(regex, desc)
         if match:
-            return match.group(1)
+            return Decimal(match.group(1))
   return None
 
 
 def get_account_map(accounts) -> Tuple[dict, dict]:
     account_to_simplefin_id = dict()
     simplefin_id_to_account = dict()
+    account_to_check_regex = dict()
     for entry in accounts.values():
         meta = entry.meta
         if meta is None:
             continue
-        simplefin_id = entry.meta.get('simplefin_id')
+        simplefin_id = entry.meta.get(SIMPLEFIN_ACCOUNT_ID_KEY)
         if simplefin_id is None:
             continue
+        check_regex = entry.meta.get(SIMPLEFIN_CHECK_REGEX_KEY, None)
         account_to_simplefin_id[entry.account] = simplefin_id
         simplefin_id_to_account[simplefin_id] = entry.account
-    return account_to_simplefin_id, simplefin_id_to_account
+        account_to_check_regex[entry.account] = check_regex
+    return account_to_simplefin_id, simplefin_id_to_account, account_to_check_regex
 
 
 class PrepareState(object):
@@ -685,8 +506,12 @@ class PrepareState(object):
         ) -> None:
         self.source = source
         self.journal = journal
-        self.account_to_simplefin_id, self.simplefin_id_to_account = get_account_map(
+        acct_to_sid, sid_to_acct, acct_to_check = get_account_map(
             journal.accounts)
+        
+        self.account_to_simplefin_id = acct_to_sid
+        self.simplefin_id_to_account = sid_to_acct
+        self.check_regex_registry = acct_to_check
 
         results.add_accounts(self.account_to_simplefin_id.keys())
 
@@ -713,7 +538,7 @@ class PrepareState(object):
                     
                     self.results.add_account(posting.account)
 
-                    self.matched_transaction_ids.extend(txn_id)
+                    self.matched_transaction_ids.add(txn_id)
 
     def get_accounts_and_entries(self):
         for raw in self.source.raw_statements:
@@ -742,11 +567,30 @@ class PrepareState(object):
         for raw_txn in raw_acct.transactions:
             if raw_txn.id in self.matched_transaction_ids:
                 continue
+            
+            # added here because the initial parsing lacks beancount journal info
             raw_txn.account = account
+            raw_txn.check_regex = self.check_regex_registry.get(account)
+
             txn = build_transaction_entry(raw_txn)
+            
             if txn:
                 pending_transactions.append(ImportResult(
                 date=txn.date, entries=[txn], info=get_info(self.source.file)
+            ))
+        
+        for raw_hld in raw_acct.holdings:
+            if raw_hld.id in self.matched_transaction_ids:
+                continue
+
+            # added here because the initial parsing lacks beancount journal info
+            raw_hld.account = account
+
+            new_account, balance, price = build_holding_entries(raw_hld)
+
+            self.results.add_account(new_account)
+            pending_transactions.append(ImportResult(
+                date=txn.date, entries=[balance, price], info=get_info(self.source.file)
             ))
         
         self.results.add_pending_entries(pending_transactions)

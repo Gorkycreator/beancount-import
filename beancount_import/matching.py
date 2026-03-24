@@ -236,8 +236,6 @@ SearchPosting = NamedTuple('SearchPosting', [
 
 DateCurrencyKey = Tuple[datetime.date, str]
 
-CHECK_KEY = 'check'
-
 
 class PostingDatabase(object):
     def __init__(self, fuzzy_match_days: int,
