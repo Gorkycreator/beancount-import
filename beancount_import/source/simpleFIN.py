@@ -1,9 +1,9 @@
 """SimpleFIN transaction source.
 
-Imports transactions and balance information for cash accounts. This source
-does not provide enough information about holdings to calculate lots, so
-transactions are imported into an optional CASH account while balance and 
-rice directives are added per stock.
+Imports transactions, balance, and price information for accounts. This
+source does not provide enough information about holdings to calculate
+lots, so transactions are imported into an optional CASH account while
+balance and price directives are added per stock.
 
 
 Data format
@@ -91,20 +91,23 @@ provide features for predicting the unknown `Expenses:FIXME` account.
 Development Notes:
 ==================
 
-SimpleFIN can connect to brokerage accounts and retrieve transactions, but the returned data
-just represents the cash side, and does not supply enough to construct the lot that was purchased.
+SimpleFIN can connect to brokerage accounts and retrieve transactions, but the
+returned data just represents the cash side, and does not supply enough to
+construct the lot that was purchased.
 
 The user should set up the following:
 
 2026-03-16 open Assets:MyBrokerage:CASH    USD
   simplefin_id: ######
 
-Transactions will be suggested with one leg in this account, and the user can put the other in a
-dummy account to fill in at a later date (or supply some source that matches another transaction).
+Transactions will be suggested with one leg in this account, and the user can
+put the other in a dummy account to fill in at a later date (or supply some
+other source that matches the transaction).
 
-Provided holdings are be treated as balances on the given dates. Testing proved that, when cost
-basis was supplied, it was an average--which doesn't help much. That info will be discarded
-and only the timestamp, ticker symbol, and shares will be recorded in a balance and price directive.
+Provided holdings are be treated as balances on the given dates. Testing proved
+that, when cost basis was supplied, it was an average--which doesn't help much.
+That info will be discarded and only the timestamp, ticker symbol, and shares
+will be recorded in a balance and price directive.
 
 For example, if SimpleFIN provides:
     {
@@ -322,7 +325,7 @@ class SimpleFinSource(Source):
         Take the JournalEditor, go through all the transactions, check against new entries.
         Add new entries to the SourceResults via `result.add_pending_entry`
         """
-        state = PrepareState(self, journal, results)
+        state = PrepareState(self.file, self.raw_statements, journal, results)
         state.get_accounts_and_entries()
 
     def get_example_key_value_pairs(self, transaction: Transaction,
@@ -440,7 +443,6 @@ def build_holding_entries(raw: RawHoldingEntry) -> tuple[str, Balance, Price]:
     return account, balance, price
 
 
-
 def build_balance_entry(date: datetime.date, account: str, amount: str, currency: str) -> Balance:
     balance = Balance(
         meta={},
@@ -456,7 +458,12 @@ def build_balance_entry(date: datetime.date, account: str, amount: str, currency
     return balance
 
 
-def build_price_entry(date: datetime.date, security: str, market_value: str, market_currency: str):
+def build_price_entry(
+        date: datetime.date,
+        security: str,
+        market_value: str,
+        market_currency: str
+    ) -> Price:
     price = Price(
         date=date,
         meta=None,
@@ -479,7 +486,13 @@ def scan_for_check_number_matches(desc: str, check_regexs: list[str]) -> Optiona
   return None
 
 
-def get_account_map(accounts) -> Tuple[dict, dict]:
+def get_account_map(accounts) -> Tuple[dict, dict, dict]:
+    """
+    Provides mapping to look up...
+     - simplefin ids from the account name
+     - account names from simplefin ids
+     - check regexes from account names
+    """
     account_to_simplefin_id = dict()
     simplefin_id_to_account = dict()
     account_to_check_regex = dict()
@@ -500,11 +513,19 @@ def get_account_map(accounts) -> Tuple[dict, dict]:
 class PrepareState(object):
     def __init__(
             self,
-            source: 'SimpleFinSource',
+            source_file: str,
+            raw_statements: list[RawAccountStatement],
             journal: JournalEditor,
             results: SourceResults
         ) -> None:
-        self.source = source
+        """
+        PrepareState takes the raw statements and the beancount journal to generate a list
+        of pending entries that haven't yet been ingested and add them to the results to be
+        mixed/deduplicated with other data sources.
+        """
+
+        self.source_file = source_file
+        self.raw_statements = raw_statements
         self.journal = journal
         acct_to_sid, sid_to_acct, acct_to_check = get_account_map(
             journal.accounts)
@@ -541,7 +562,7 @@ class PrepareState(object):
                     self.matched_transaction_ids.add(txn_id)
 
     def get_accounts_and_entries(self):
-        for raw in self.source.raw_statements:
+        for raw in self.raw_statements:
             self._process_raw_account(raw)
     
     def _process_raw_account(self, raw_acct: RawAccountStatement):
@@ -550,7 +571,8 @@ class PrepareState(object):
             all = [(self.simplefin_id_to_account.get(key), key) for key in self.simplefin_id_to_account.keys()]
             acct_name = raw_acct.name
             org = raw_acct.org
-            msg = f'No account matching Simplefin ID: {raw_acct.account_id} Name of account: {acct_name} from {org}.'
+            msg = (f'No account matching Simplefin ID: {raw_acct.account_id} '
+                    'Name of account: {acct_name} from {org}.')
             msg += "\n\nAdd this ID to the metadata on an open directive, like so: `simplefin_id: \"<id>\"`"
             msg += f"\nKnown accounts: {all}"
             self.results.add_warning(msg)
@@ -560,7 +582,7 @@ class PrepareState(object):
         bal_amnt = raw_acct.balance.get('amount')
         balance = build_balance_entry(bal_date, account, bal_amnt, raw_acct.currency)
         self.results.add_pending_entry(ImportResult(
-            date=bal_date, entries=[balance], info=get_info(self.source.file)
+            date=bal_date, entries=[balance], info=get_info(self.source_file)
         ))
 
         pending_transactions = list()
@@ -576,7 +598,7 @@ class PrepareState(object):
             
             if txn:
                 pending_transactions.append(ImportResult(
-                date=txn.date, entries=[txn], info=get_info(self.source.file)
+                date=txn.date, entries=[txn], info=get_info(self.source_file)
             ))
         
         for raw_hld in raw_acct.holdings:
@@ -590,7 +612,7 @@ class PrepareState(object):
 
             self.results.add_account(new_account)
             pending_transactions.append(ImportResult(
-                date=txn.date, entries=[balance, price], info=get_info(self.source.file)
+                date=txn.date, entries=[balance, price], info=get_info(self.source_file)
             ))
         
         self.results.add_pending_entries(pending_transactions)
