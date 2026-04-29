@@ -13,7 +13,7 @@ testdata_dir = os.path.realpath(
 
 testdata_json = os.path.join(testdata_dir, "simpeFIN.json")
 
-
+# TODO: this test was loosely copied from ofx_test.py and needs to be completed for SimpleFin
 
 
 

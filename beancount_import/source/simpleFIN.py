@@ -88,7 +88,7 @@ entry in the JSON file. The `memo`, `description`, and `payee` metadata fields
 provide features for predicting the unknown `Expenses:FIXME` account.
 
 
-Development Notes:
+Holding directives
 ==================
 
 SimpleFIN can connect to brokerage accounts and retrieve transactions, but the
@@ -135,6 +135,22 @@ Where...
 - Currency is used to determine the price units
 
 
+
+# TODO: this needs to be updated to represent the hook system
+What to do when SimpleFin doesn't supply enough holding information
+===================================================================
+
+For certain accounts, SimpleFin can supply data with holes and/or information that
+breaks Beancount's syntax. To handle these edge cases, you can supply a dictionary
+to the parser via the `holding_metadata_fallback` argument. This dictionary should
+follow the following format:
+
+    {
+        "<error regex>": <custom function>,
+        ...
+    }
+
+
 ======================================================
 
 Author: Gorkycreator (https://github.com/Gorkycreator)
@@ -147,7 +163,7 @@ import json
 from glob import glob
 from collections import OrderedDict
 import itertools
-from typing import Hashable, List, Dict, NamedTuple, Optional, Any, Tuple
+from typing import Callable, List, Optional, Any, Tuple, TYPE_CHECKING
 from dataclasses import dataclass
 from decimal import Decimal
 import datetime
@@ -169,6 +185,9 @@ from ..journal_editor import JournalEditor
 from .description_based_source import DescriptionBasedSource, get_pending_and_invalid_entries
 from .mint import _get_key_from_posting
 from ..posting_date import get_posting_date, POSTING_DATE_KEY
+
+if TYPE_CHECKING:
+    from simpleFIN_hooks import TransactionHook, HoldingHook, AccountHook, GlobalHook
 
 
 # API dictionary keys
@@ -307,6 +326,10 @@ class RawAccountStatement():
 class SimpleFinSource(Source):
     def __init__(self,
                  json_file: str,
+                 global_hooks: List[GlobalHook] = list(),
+                 account_hooks: List[AccountHook] = list(),
+                 transaction_hooks: List[TransactionHook] = list(),
+                 holding_hooks: List[HoldingHook] = list(),
                  **kwargs
         ) -> None:
         super().__init__(**kwargs)
@@ -315,17 +338,85 @@ class SimpleFinSource(Source):
         with open(json_file, 'r') as f:
             simplefin_data = json.load(f)
 
-        self.raw_statements = list()  # type: list[RawAccountStatement]
+        self.raw_statements = list()   # type: list[RawAccountStatement]
 
         for statement in simplefin_data.get('accounts'):
             self.raw_statements.append(RawAccountStatement.from_simplefin_statement(statement))
+
+        self.global_hooks = global_hooks
+        self.account_hooks = account_hooks
+        self.transaction_hooks = transaction_hooks
+        self.holding_hooks = holding_hooks
+    
+    def _process_hooks(self, raw_statements: List[RawAccountStatement]) -> List[RawAccountStatement]:
+        # TODO: test and confirm this works with no hooks
+        preprocessed_statements = raw_statements
+        for hook in self.global_hooks:
+            preprocessed_statements = hook(preprocessed_statements)
+
+        final_output = list()
+        for stmt in preprocessed_statements:
+            statement_list = [stmt]
+            for hook in self.account_hooks:
+                resulting_statements = list()
+                for s in statement_list:
+                    hook_results = hook(s)
+                    resulting_statements.extend(hook_results)
+                statement_list = resulting_statements
+            
+            for current_statement in statement_list:
+            
+                processed_txns = list()
+                for txn in current_statement.transactions:
+                    txn_list = [txn]
+                    for hook in self.transaction_hooks:
+                        resulting_txns = list()
+                        for t in txn_list:
+                            hook_results = hook(
+                                                t,
+                                                current_statement.account_id,
+                                                current_statement.name,
+                                                current_statement.org,
+                                                current_statement.currency
+                                            )
+                            resulting_txns.extend(hook_results)
+                        txn_list = resulting_txns
+                    processed_txns.extend(txn_list)
+                
+                current_statement.transactions = processed_txns
+
+                processed_hlds = list()
+                for hld in current_statement.holdings:
+                    hld_list = [hld]
+                    for hook in self.holding_hooks:
+                        resulting_hlds = []
+                        for h in hld_list:
+                            hook_results = hook(
+                                                h,
+                                                current_statement.account_id,
+                                                current_statement.name,
+                                                current_statement.org,
+                                                current_statement.currency
+                                            )
+                            resulting_hlds.extend(hook_results)
+                        hld_list = resulting_hlds
+                    processed_hlds.extend(hld_list)
+                
+                current_statement.holdings = processed_hlds
+
+                final_output.append(current_statement)
+        
+        return final_output
+
 
     def prepare(self, journal: JournalEditor, results: SourceResults) -> None:
         """
         Take the JournalEditor, go through all the transactions, check against new entries.
         Add new entries to the SourceResults via `result.add_pending_entry`
         """
-        state = PrepareState(self.file, self.raw_statements, journal, results)
+        adjusted_statements = self._process_hooks(self.raw_statements)
+
+        state = PrepareState(self.file, adjusted_statements, journal, results)
         state.get_accounts_and_entries()
 
     def get_example_key_value_pairs(self, transaction: Transaction,
@@ -418,9 +509,11 @@ def build_transaction_entry(raw: RawTransactionEntry) -> Transaction:
     return entry
 
 
-def build_holding_entries(raw: RawHoldingEntry) -> tuple[str, Balance, Price]:
+def build_holding_entries(raw: RawHoldingEntry) -> tuple[str, Balance, Optional[Price]]:
     """
-    Returns a string representing the account, a balance directive, and a price directive
+    Returns a string representing the account, a balance directive, and a price directive.
+    Testing showed that some accounts can return holdings with no value, so skip the price
+    directive on those.
     """
 
     date = datetime.date.fromtimestamp(raw.date)
@@ -434,11 +527,11 @@ def build_holding_entries(raw: RawHoldingEntry) -> tuple[str, Balance, Price]:
 
     balance = build_balance_entry(date, account, raw.amount, raw.currency)
 
-    print(raw)
-    market_price = float(raw.market_value) / float(raw.amount)
-    market_price = str(round(market_price, SECURITY_ROUNDING))
-    print(market_price)
-    price = build_price_entry(date, raw.currency, market_price, raw.market_currency)
+    price = None
+    if float(raw.amount):
+        market_price = float(raw.market_value) / float(raw.amount)
+        market_price = str(round(market_price, SECURITY_ROUNDING))
+        price = build_price_entry(date, raw.currency, market_price, raw.market_currency)
 
     return account, balance, price
 
@@ -572,7 +665,7 @@ class PrepareState(object):
             acct_name = raw_acct.name
             org = raw_acct.org
             msg = (f'No account matching Simplefin ID: {raw_acct.account_id} '
-                    'Name of account: {acct_name} from {org}.')
+                   f'Name of account: {acct_name} from {org}.')
             msg += "\n\nAdd this ID to the metadata on an open directive, like so: `simplefin_id: \"<id>\"`"
             msg += f"\nKnown accounts: {all}"
             self.results.add_warning(msg)
@@ -610,9 +703,13 @@ class PrepareState(object):
 
             new_account, balance, price = build_holding_entries(raw_hld)
 
+            directives = [balance]
+            if price:
+                directives.append(price)
+
             self.results.add_account(new_account)
             pending_transactions.append(ImportResult(
-                date=txn.date, entries=[balance, price], info=get_info(self.source_file)
+                date=raw_hld.date, entries=directives, info=get_info(self.source_file)
             ))
         
         self.results.add_pending_entries(pending_transactions)
