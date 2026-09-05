@@ -135,20 +135,17 @@ Where...
 - Currency is used to determine the price units
 
 
-
-# TODO: this needs to be updated to represent the hook system
 What to do when SimpleFin doesn't supply enough holding information
 ===================================================================
 
 For certain accounts, SimpleFin can supply data with holes and/or information that
-breaks Beancount's syntax. To handle these edge cases, you can supply a dictionary
-to the parser via the `holding_metadata_fallback` argument. This dictionary should
-follow the following format:
+breaks Beancount's syntax. To handle these edge cases, you can add hook functions to
+your configuration files. See `simpleFin_hooks.py` for more details.
 
-    {
-        "<error regex>": <custom function>,
-        ...
-    }
+Examples:
+  - Merge duplicate accounts
+  - Clean up invalid characters in currencies
+  - infer missing data
 
 
 ======================================================
@@ -326,10 +323,10 @@ class RawAccountStatement():
 class SimpleFinSource(Source):
     def __init__(self,
                  json_file: str,
-                 global_hooks: List[GlobalHook] = list(),
-                 account_hooks: List[AccountHook] = list(),
-                 transaction_hooks: List[TransactionHook] = list(),
-                 holding_hooks: List[HoldingHook] = list(),
+                 global_hooks: List['GlobalHook'] = list(),
+                 account_hooks: List['AccountHook'] = list(),
+                 transaction_hooks: List['TransactionHook'] = list(),
+                 holding_hooks: List['HoldingHook'] = list(),
                  **kwargs
         ) -> None:
         super().__init__(**kwargs)
@@ -349,7 +346,6 @@ class SimpleFinSource(Source):
         self.holding_hooks = holding_hooks
     
     def _process_hooks(self, raw_statements: List[RawAccountStatement]) -> List[RawAccountStatement]:
-        # TODO: test and confirm this works with no hooks
         preprocessed_statements = raw_statements
         for hook in self.global_hooks:
             preprocessed_statements = hook(preprocessed_statements)
